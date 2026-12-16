@@ -298,7 +298,7 @@ namespace ams::ble {
             if (!events::IsRadioEnabled()) return;
             const size_t active_count = LinkCount();
             // At the three-BLE-link limit, keep the stack quiet: no new parameter negotiation or scan.
-            if (active_count >= 3) {
+            if (!StableBleLinkPolicy()) {
                 log::Write("BLE link guard: three BLE links active, freezing rebalance and discovery");
                 return;
             }
@@ -762,9 +762,13 @@ namespace ams::ble {
         }
 
         bool PairingScanWanted(size_t active_links) {
-            // The pairing screen may add BLE pads, but never let a fifth GATT setup enter the stack.
-            // With 3 BLE links already active, leave the radio exclusively to connected pads.
+            // Keep BLE discovery bounded by live GATT links. Joy-Con and classic controllers are not counted here.
             return active_links < 3;
+        }
+
+        bool StableBleLinkPolicy() {
+            // At one or two BLE links use the Ruby 6/12 mode. At three, keep the radio quiet.
+            return LinkCount() < 3;
         }
 
         // Set when PrepareForSleep dropped the link: that end of link is no reason to cycle the radio on wake
