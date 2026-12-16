@@ -22,6 +22,14 @@ jobs:
           git config --global --add safe.directory '*'
           git submodule update --init --recursive
 
+      - name: Install devkitPro dependency
+        run: dkp-pacman -S --noconfirm switch-libjpeg-turbo
+
+      - name: Install pinned libnx from submodule
+        run: |
+          make -C lib/libnx
+          make -C lib/libnx install
+
       - name: Ensure zip is available
         run: |
           if ! command -v zip >/dev/null 2>&1; then
