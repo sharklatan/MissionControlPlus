@@ -262,10 +262,13 @@ namespace ams::ble {
         // Requests connection parameters appropriate to the number of active pads. One pad keeps Ruby's proven
         // stable interval; more pads share the radio at a 15 ms harmonic (25 ms for crowded mixed setups).
         u16 GetTargetMaxConnectionInterval(size_t active_count) {
-            const size_t total_controllers = std::max({static_cast<size_t>(1), active_count, controller::GetControllerCount()});
-            if ((total_controllers >= 4) && (total_controllers > active_count)) return 20;
-            if (total_controllers >= 2) return 12;
-            return 0;
+            const size_t ble_count = active_count;
+            const size_t total_controllers = std::max({static_cast<size_t>(1), ble_count, controller::GetControllerCount()});
+            // One or two BLE links keep Ruby's proven 6/12 mode.
+            if (ble_count < 3) return 0;
+            // Three BLE links use the quiet 12/12 ceiling; classic/Joy-Con are kept outside the BLE GATT budget.
+            if ((total_controllers >= 4) && (total_controllers > ble_count)) return 20;
+            return 12;
         }
 
         u16 RequestConnectionParameters(const bluetooth::Address &address, size_t active_count) {
@@ -301,6 +304,10 @@ namespace ams::ble {
             if (!StableBleLinkPolicy()) {
                 log::Write("BLE link guard: three BLE links active, freezing rebalance and discovery");
                 return;
+            }
+            if (active_count < 3) {
+                // Ruby: 6/12, latency 4, timeout 400 for 1-2 BLE pads.
+                log::Write("BLE link guard: %zu BLE link(s), Ruby 6/12 mode", active_count);
             }
             if (active_count == 0) return;
             const u16 target_max = GetTargetMaxConnectionInterval(active_count);
@@ -1379,8 +1386,9 @@ namespace ams::ble {
                 // Any gamepad in pairing mode while the Controllers screen is open; only remembered ones that are
                 // not connected yet, in short bursts, the rest of the time
                 const bool classic_busy = events::ClassicActivityWithin(ClassicActivityHoldOff);
+                // Classic pairing and active BLE links share the Broadcom radio. Do not start BLE discovery in that window.
                 const bool in_window = !classic_busy && events::IsPairingWindowOpen() && events::IsRadioEnabled()
-                    && PairingScanWanted(LinkCount());
+                    && PairingScanWanted(LinkCount()) && (LinkCount() < 2 || !classic_busy);
                 const bool background = !classic_busy && !in_window && BackgroundScanWanted();
                 if (!connected && (in_window || background)) {
                     bool eightbitdo = false;
