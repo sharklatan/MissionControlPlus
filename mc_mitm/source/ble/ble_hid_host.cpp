@@ -49,7 +49,6 @@ namespace ams::ble {
 
         constinit u8 g_client_if = InvalidClientIf;
         RadioRecovery g_radio_recovery;
-        constinit u32 g_pairing_window_generation = 0;
 
         // EXPERIMENT. A second link at once was refused (0x29e71) on the client_if already holding a link; another
         // client is tried for it: one registered for us if the stack has room, else one of btm's (it never connects
@@ -747,23 +746,6 @@ namespace ams::ble {
 
         // Covers one classic inquiry (10.24 s), during which the stack refuses connections
         constexpr TimeSpan ConnectRefusedRetryTime = TimeSpan::FromSeconds(12);
-
-        // A remembered controller that is not connected yet
-        bool HasUnlinkedRemembered() {
-            bluetooth::Address remembered[MaxRememberedDevices];
-            size_t count;
-            {
-                std::scoped_lock lk(g_autoconnect_lock);
-                count = g_remembered_count;
-                std::memcpy(remembered, g_remembered, sizeof(remembered));
-            }
-            for (size_t i = 0; i < count; ++i) {
-                if (!IsLinked(remembered[i])) {
-                    return true;
-                }
-            }
-            return false;
-        }
 
         bool BackgroundScanWanted() {
             if (!AutoConnectEnabled() || !events::IsRadioEnabled() || events::IsPairingWindowOpen()) {
