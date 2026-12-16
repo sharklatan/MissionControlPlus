@@ -296,6 +296,11 @@ namespace ams::ble {
             return R_SUCCEEDED(rc) ? (max_interval ? max_interval : 12) : 0;
         }
 
+        bool StableBleLinkPolicy() {
+            // At one or two BLE links use the Ruby 6/12 mode. At three, keep the radio quiet.
+            return LinkCount() < 3;
+        }
+
         void RebalanceConnectionParameters() {
             // Never touch the radio while the console is asleep or Bluetooth is switched off.
             if (!events::IsRadioEnabled()) return;
@@ -771,11 +776,6 @@ namespace ams::ble {
         bool PairingScanWanted(size_t active_links) {
             // Keep BLE discovery bounded by live GATT links. Joy-Con and classic controllers are not counted here.
             return active_links < 3;
-        }
-
-        bool StableBleLinkPolicy() {
-            // At one or two BLE links use the Ruby 6/12 mode. At three, keep the radio quiet.
-            return LinkCount() < 3;
         }
 
         // Set when PrepareForSleep dropped the link: that end of link is no reason to cycle the radio on wake
