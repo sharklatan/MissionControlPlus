@@ -297,6 +297,11 @@ namespace ams::ble {
             // Never touch the radio while the console is asleep or Bluetooth is switched off.
             if (!events::IsRadioEnabled()) return;
             const size_t active_count = LinkCount();
+            // At the three-BLE-link limit, keep the stack quiet: no new parameter negotiation or scan.
+            if (active_count >= 3) {
+                log::Write("BLE link guard: three BLE links active, freezing rebalance and discovery");
+                return;
+            }
             if (active_count == 0) return;
             const u16 target_max = GetTargetMaxConnectionInterval(active_count);
             std::scoped_lock lk(g_controller_lock);
@@ -751,9 +756,15 @@ namespace ams::ble {
             if (!AutoConnectEnabled() || !events::IsRadioEnabled() || events::IsPairingWindowOpen()) {
                 return false;
             }
-            // Scanning while an active BLE HID link is up risks the Broadcom stack crash seen on this console.
-            // Pair additional pads only from Change Grip/Order; background scans stay limited to zero links.
+            // Scanning while active BLE HID links are up risks the Broadcom stack crash seen on this console.
+            // Keep the two-link safe mode: background discovery is allowed only until the first BLE pad.
             return (LinkCount() == 0);
+        }
+
+        bool PairingScanWanted(size_t active_links) {
+            // The pairing screen may add BLE pads, but never let a fifth GATT setup enter the stack.
+            // With 3 BLE links already active, leave the radio exclusively to connected pads.
+            return active_links < 3;
         }
 
         // Set when PrepareForSleep dropped the link: that end of link is no reason to cycle the radio on wake
@@ -836,6 +847,10 @@ namespace ams::ble {
         bool RecoverRadioIfNeeded() {
             static size_t reported_active_links = 0;
             const size_t active_links = LinkCount();
+            if (active_links >= 3) {
+                // Three live BLE links must not trigger a pairing recovery cycle.
+                return true;
+            }
             const bool deferred = g_radio_recovery.Pending() && mitm::GetGlobalConfig()->ble.radio_cycle &&
                 events::IsPairingWindowOpen() && events::IsRadioEnabled() && (active_links != 0);
             if (deferred && (active_links != reported_active_links)) {
@@ -1360,7 +1375,8 @@ namespace ams::ble {
                 // Any gamepad in pairing mode while the Controllers screen is open; only remembered ones that are
                 // not connected yet, in short bursts, the rest of the time
                 const bool classic_busy = events::ClassicActivityWithin(ClassicActivityHoldOff);
-                const bool in_window = !classic_busy && events::IsPairingWindowOpen() && events::IsRadioEnabled();
+                const bool in_window = !classic_busy && events::IsPairingWindowOpen() && events::IsRadioEnabled()
+                    && PairingScanWanted(LinkCount());
                 const bool background = !classic_busy && !in_window && BackgroundScanWanted();
                 if (!connected && (in_window || background)) {
                     bool eightbitdo = false;
