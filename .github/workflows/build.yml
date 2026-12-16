@@ -17,6 +17,11 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
+      - name: Configure git and verify submodules
+        run: |
+          git config --global --add safe.directory '*'
+          git submodule update --init --recursive
+
       - name: Ensure zip is available
         run: |
           if ! command -v zip >/dev/null 2>&1; then
