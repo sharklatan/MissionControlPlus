@@ -18,6 +18,8 @@
 #include "ble_gatt.hpp"
 #include "ble_log.hpp"
 #include "ble_results.hpp"
+#include "ble_advertising.hpp"
+#include "ble_recovery.hpp"
 #include "../mcmitm_config.hpp"
 #include "../mcmitm_initialization.hpp"
 #include "../bluetooth_mitm/bluetooth/bluetooth_ble.hpp"
@@ -46,6 +48,8 @@ namespace ams::ble {
         constexpr u32 BondTransport_Le = 2;
 
         constinit u8 g_client_if = InvalidClientIf;
+        RadioRecovery g_radio_recovery;
+        constinit u32 g_pairing_window_generation = 0;
 
         // EXPERIMENT. A second link at once was refused (0x29e71) on the client_if already holding a link; another
         // client is tried for it: one registered for us if the stack has room, else one of btm's (it never connects
@@ -54,10 +58,36 @@ namespace ams::ble {
         // The client the link being set up was connected with
         constinit u8 g_setup_client_if = InvalidClientIf;
 
-        // A refused pairing leaves the stack refusing the next ones for a while, so asking again straight away
-        // only keeps that going
-        constexpr TimeSpan PairingRetryBackoff = TimeSpan::FromSeconds(30);
-        constinit s64 g_pairing_failed_tick = 0;
+        // A refused pairing leaves that pad's next attempts refused for a short while; other pads are not held back.
+        constexpr s64 PairingRetryBackoffMs = 5000;
+        struct PairingFailure {
+            bluetooth::Address address = {};
+            s64 tick = 0;
+        };
+        constinit PairingFailure g_pairing_failures[MaxBleControllers];
+
+        bool PairingBackoffActive(const bluetooth::Address &address) {
+            for (const auto &failure : g_pairing_failures) {
+                if (failure.tick && AddressEqual(failure.address, address) &&
+                    ((os::GetSystemTick() - os::Tick(failure.tick)).ToTimeSpan().GetMilliSeconds() < PairingRetryBackoffMs)) return true;
+            }
+            return false;
+        }
+
+        void NotePairingFailure(const bluetooth::Address &address) {
+            auto *oldest = &g_pairing_failures[0];
+            for (auto &failure : g_pairing_failures) {
+                if (AddressEqual(failure.address, address)) { oldest = &failure; break; }
+                if (failure.tick < oldest->tick) oldest = &failure;
+            }
+            *oldest = {address, os::GetSystemTick().GetInt64Value()};
+        }
+
+        void ClearPairingFailures(const bluetooth::Address *address = nullptr) {
+            for (auto &failure : g_pairing_failures) {
+                if (!address || AddressEqual(failure.address, *address)) failure = {};
+            }
+        }
 
         // Which driver a pad gets, told apart by its services once discovered
         enum ControllerKind {
@@ -99,7 +129,7 @@ namespace ams::ble {
         /* Controllers presented to the system, one per established link. Links are set up one at a time by the
            host thread; once presented, a link runs on its own (its input arrives on the btdrv event threads) while
            the host thread looks for the next controller. */
-        constexpr size_t MaxLinks = 2;
+        constexpr size_t MaxLinks = MaxBleControllers;
 
         struct Link {
             bool used = false;
@@ -110,7 +140,9 @@ namespace ams::ble {
             bool paired = false;    // bonded (Xbox): it pairs again only after a radio cycle
             bool managed = false;   // HID service on the managed data path (8BitDo)
             std::shared_ptr<controller::BleHidController> controller;
+            std::shared_ptr<controller::XboxOneBleController> xbox_controller;
             std::shared_ptr<controller::SwitchController> switch_controller;
+            u16 negotiated_max_interval = 0;
             s64 neutral_due[NeutralReportCount] = {};
             s64 present_tick = 0;
             s64 last_input_tick = 0;
@@ -228,8 +260,55 @@ namespace ams::ble {
             }
         }
 
+        // Requests connection parameters appropriate to the number of active pads. One pad keeps Ruby's proven
+        // stable interval; more pads share the radio at a 15 ms harmonic (25 ms for crowded mixed setups).
+        u16 GetTargetMaxConnectionInterval(size_t active_count) {
+            const size_t total_controllers = std::max({static_cast<size_t>(1), active_count, controller::GetControllerCount()});
+            if ((total_controllers >= 4) && (total_controllers > active_count)) return 20;
+            if (total_controllers >= 2) return 12;
+            return 0;
+        }
+
+        u16 RequestConnectionParameters(const bluetooth::Address &address, size_t active_count) {
+            const u16 max_interval = GetTargetMaxConnectionInterval(active_count);
+            BtdrvBleConnectionParameter param = {
+                .min_conn_interval = 6,
+                .max_conn_interval = 12,
+                .min_ce_length     = 0,
+                .max_ce_length     = 0,
+                .slave_latency     = 4,
+                .supervision_tout  = 400,
+            };
+            if (max_interval != 0) {
+                param.min_conn_interval = (max_interval == 20) ? 16 : max_interval;
+                param.max_conn_interval = max_interval;
+                param.slave_latency = 0;
+                param.supervision_tout = 300;
+            }
+
+            const Result rc = btdrvSetBleConnectionParameter(address, &param, false);
+            log::Write("btdrvSetBleConnectionParameter [%02x:%02x:%02x:%02x:%02x:%02x] min=%u max=%u latency=%u timeout=%u pads=%zu rc=0x%x",
+                address.address[0], address.address[1], address.address[2], address.address[3], address.address[4], address.address[5],
+                param.min_conn_interval, param.max_conn_interval, param.slave_latency, param.supervision_tout,
+                controller::GetControllerCount(), rc.GetValue());
+            return R_SUCCEEDED(rc) ? (max_interval ? max_interval : 12) : 0;
+        }
+
+        void RebalanceConnectionParameters() {
+            // Never touch the radio while the console is asleep or Bluetooth is switched off.
+            if (!events::IsRadioEnabled()) return;
+            const size_t active_count = LinkCount();
+            if (active_count == 0) return;
+            const u16 target_max = GetTargetMaxConnectionInterval(active_count);
+            std::scoped_lock lk(g_controller_lock);
+            for (auto &link : g_links) {
+                if (link.used && (link.negotiated_max_interval != target_max)) {
+                    link.negotiated_max_interval = RequestConnectionParameters(link.address, active_count);
+                }
+            }
+        }
+
         // Withdraws a link's controller from the system. The link is closed first unless it is already down.
-        // Returns whether the pad was bonded (an Xbox controller), whose end calls for a radio cycle.
         bool TeardownLink(u32 conn_id, bool link_down, bool by_cycle = false) {
             Link removed;
             {
@@ -251,7 +330,11 @@ namespace ams::ble {
             if (!link_down && events::IsRadioEnabled()) {
                 static_cast<void>(btdrvDisconnectGattServer(conn_id));
             }
-            // A rumble write would touch the radio, which wakes a sleeping console
+            // A rumble write would touch the radio, which wakes a sleeping console. Stopping the controller
+            // first also prevents an in-flight input dispatch from processing another report after detach.
+            if (removed.xbox_controller) {
+                removed.xbox_controller->Disconnect();
+            }
             if (removed.controller && events::IsRadioEnabled()) {
                 removed.controller->StopRumble();
             }
@@ -267,6 +350,7 @@ namespace ams::ble {
                 g_eightbitdo_managed = true;
                 log::Write("8BitDo link on the HID data path ended early, back to the managed data path");
             }
+            RebalanceConnectionParameters();
             return removed.paired;
         }
 
@@ -289,46 +373,10 @@ namespace ams::ble {
             }
         }
 
-        /* Advertisement parsing */
-
-        struct AdvertisementSummary {
-            char name[0x20];
-            bool has_appearance;
-            u16 appearance;
-        };
-
-        void ParseAdvertisements(const BtdrvBleAdvertisement *ad_list, u8 count, AdvertisementSummary *out) {
-            std::memset(out, 0, sizeof(*out));
-
-            count = std::min<u8>(count, 10);
-            for (u8 i = 0; i < count; ++i) {
-                auto &ad = ad_list[i];
-                size_t len = std::min<size_t>(ad.size, sizeof(ad.data));
-
-                switch (ad.type) {
-                    case BtdrvAdType_ShortenedLocalName:
-                    case BtdrvAdType_CompleteLocalName: {
-                        size_t n = std::min(len, sizeof(out->name) - 1);
-                        std::memcpy(out->name, ad.data, n);
-                        out->name[n] = '\0';
-                        break;
-                    }
-                    case BtdrvAdType_Appearance:
-                        if (len >= 2) {
-                            out->has_appearance = true;
-                            out->appearance = ad.data[0] | (ad.data[1] << 8);
-                        }
-                        break;
-                    default:
-                        break;
-                }
-            }
-        }
-
-        // The name only travels in the scan response, which isn't always reported. Which driver a pad gets is
-        // decided later from its HID Report Map, see NoteReportMap.
-        bool IsSupportedController(const AdvertisementSummary &summary) {
-            return (std::strncmp(summary.name, "Xbox", 4) == 0) || (std::strncmp(summary.name, "8BitDo", 6) == 0) || (summary.has_appearance && (summary.appearance == AppearanceGamepad));
+        // Advertisements are parsed with the shared helper: Classic-only inquiry results must never enter GATT,
+        // and Xbox pads often place their name in a separate scan response (appearance fallback).
+        bool IsSupportedCandidate(const AdvertisementSummary &summary) {
+            return IsXboxCandidate(summary) || ((summary.name[0] != '\0') && (std::strncmp(summary.name, "8BitDo", 6) == 0));
         }
 
         // An input Report notification from a connected pad, from whichever stream it arrives on
@@ -386,6 +434,8 @@ namespace ams::ble {
 
                 auto &notify = g_le_hid_record.info.client_notify;
                 if (g_le_hid_record.type != BtdrvBleEventType_ClientNotify) {
+                    // The LE HID data path can deliver connection lifecycle events too; apply them to link state.
+                    static_cast<void>(events::OnBleEvent(g_le_hid_record.type, &g_le_hid_record.info));
                     events::Log(g_le_hid_record);
                     continue;
                 }
@@ -509,7 +559,7 @@ namespace ams::ble {
 
             // The stack refuses the first pairing after a wake, and the controller only stays in pairing mode for
             // a few seconds after that refusal; cycling straight away lets the first attempt after a wake succeed
-            if (woke) {
+            if (woke && (LinkCount() == 0)) {
                 log::Write("radio cycle after wake");
                 RecycleRadio();
             }
@@ -719,17 +769,13 @@ namespace ams::ble {
             if (!AutoConnectEnabled() || !events::IsRadioEnabled() || events::IsPairingWindowOpen()) {
                 return false;
             }
-            // Scan when no BLE controller is connected (Dock/HOME pairing) or when another remembered controller is unlinked.
-            return (LinkCount() == 0) || (g_have_remembered && HasUnlinkedRemembered());
+            // Scanning while an active BLE HID link is up risks the Broadcom stack crash seen on this console.
+            // Pair additional pads only from Change Grip/Order; background scans stay limited to zero links.
+            return (LinkCount() == 0);
         }
 
         // Set when PrepareForSleep dropped the link: that end of link is no reason to cycle the radio on wake
         constinit bool g_dropped_for_sleep = false;
-
-        // Set when a bonded (Xbox) link ended while other controllers were connected: the cycle that lets that
-        // pad pair again would drop them too (a DualShock/DualSense switches itself off when its link goes), so it
-        // waits until the pad is back and about to pair
-        constinit bool g_cycle_pending = false;
 
         // EXPERIMENT. The stack refuses every CreateBond for a controller that has been switched off until the
         // console restarts. A restart is not the only thing that resets the stack: btm cycles the radio whenever
@@ -772,9 +818,8 @@ namespace ams::ble {
                     break;
                 }
             }
-            g_pairing_failed_tick = 0;
+            ClearPairingFailures();
             g_extra_client_if = InvalidClientIf;
-            g_cycle_pending = false;
 
             if (u8 spare = events::GetSpareClientIf(); spare != InvalidClientIf) {
                 g_client_if = spare;
@@ -802,6 +847,56 @@ namespace ams::ble {
             }
 
             log::Write("radio cycle: no gatt client available, keeping client_if=%u", g_client_if);
+        }
+
+        // A failed pairing may request a radio reset, but only with zero BLE links, in Change Grip/Order,
+        // awake, and at most once a minute. Working pads are never dropped to rescue a failing one.
+        bool RecoverRadioIfNeeded() {
+            static size_t reported_active_links = 0;
+            const size_t active_links = LinkCount();
+            const bool deferred = g_radio_recovery.Pending() && mitm::GetGlobalConfig()->ble.radio_cycle &&
+                events::IsPairingWindowOpen() && events::IsRadioEnabled() && (active_links != 0);
+            if (deferred && (active_links != reported_active_links)) {
+                log::Write("BLE pairing recovery deferred while %zu BLE links remain active", active_links);
+            }
+            reported_active_links = deferred ? active_links : 0;
+
+            if (!g_radio_recovery.WaitingForClients()) {
+                if (!g_radio_recovery.Begin(mitm::GetGlobalConfig()->ble.radio_cycle,
+                        events::IsPairingWindowOpen(), events::IsRadioEnabled(), active_links,
+                        os::GetSystemTick().ToTimeSpan().GetMilliSeconds())) {
+                    if (mitm::GetGlobalConfig()->ble.radio_cycle && g_radio_recovery.Pending() &&
+                            events::IsPairingWindowOpen() && events::IsRadioEnabled() && (active_links == 0)) {
+                        events::Pump(TimeSpan::FromMilliSeconds(100));
+                        return false;
+                    }
+                    return true;
+                }
+
+                log::Write("BLE pairing recovery: no active BLE links, resetting stack");
+                const u32 generation = events::GetClientRegistrationGeneration();
+                Result rc = btdrvEmulateBluetoothCrash(BtdrvFatalReason_Unknown1);
+                log::Write("BLE pairing recovery: radio cycle rc=0x%x", rc.GetValue());
+                if (R_FAILED(rc)) return true;
+                g_radio_recovery.AwaitClients(generation);
+            }
+
+            events::WaitFor(events::InvalidType, TimeSpan::FromSeconds(8), nullptr, [&](const EventRecord &) {
+                return !events::IsRadioEnabled() || g_radio_recovery.AcceptClients(
+                    events::GetClientRegistrationGeneration(), events::GetAvailableClientIfCount());
+            });
+            if (g_radio_recovery.WaitingForClients() || !events::IsRadioEnabled()) {
+                log::Write("BLE pairing recovery: still waiting for fresh GATT clients");
+                return false;
+            }
+
+            ClearPairingFailures();
+            g_client_if = events::GetSpareClientIf();
+            g_extra_client_if = InvalidClientIf;
+            log::Write("BLE pairing recovery: new GATT clients available; hold Xbox sync to pair again");
+            // Let Classic controllers reconnect before BLE scanning competes for the shared radio.
+            events::Pump(TimeSpan::FromSeconds(12));
+            return true;
         }
 
         /* Finding and connecting the controller */
@@ -875,9 +970,10 @@ namespace ams::ble {
                     if (EightBitDoHeld() && IsKnownEightBitDo(r.info.scan_result.address)) {
                         return false;
                     }
-                    AdvertisementSummary summary;
-                    ParseAdvertisements(r.info.scan_result.ad_list, r.info.scan_result.count, &summary);
-                    const bool supported = only_remembered ? IsRememberedDevice(r.info.scan_result.address) : IsSupportedController(summary);
+                    const auto summary = ParseAdvertisements(r.info.scan_result.ad_list, r.info.scan_result.count);
+                    if (!IsBleAdvertisement(summary, r.info.scan_result.device_type)) return false;
+                    if (PairingBackoffActive(r.info.scan_result.address)) return false;
+                    const bool supported = only_remembered ? IsRememberedDevice(r.info.scan_result.address) : IsSupportedCandidate(summary);
                     if (!supported) {
                         return false;
                     }
@@ -914,9 +1010,8 @@ namespace ams::ble {
 
             *out_address = e.info.scan_result.address;
             {
-                AdvertisementSummary summary;
-                ParseAdvertisements(e.info.scan_result.ad_list, e.info.scan_result.count, &summary);
-                *out_eightbitdo = (std::strncmp(summary.name, "8BitDo", 6) == 0) || IsKnownEightBitDo(*out_address);
+                const auto summary = ParseAdvertisements(e.info.scan_result.ad_list, e.info.scan_result.count);
+                *out_eightbitdo = (summary.name[0] != '\0' && std::strncmp(summary.name, "8BitDo", 6) == 0) || IsKnownEightBitDo(*out_address);
             }
             events::LogAddress(*out_eightbitdo ? "found controller (8BitDo)" : "found controller", *out_address);
 
@@ -1032,13 +1127,6 @@ namespace ams::ble {
             R_RETURN(rc);
         }
 
-        bool PairingBackoffActive() {
-            if (g_pairing_failed_tick == 0) {
-                return false;
-            }
-            return (os::GetSystemTick() - os::Tick(g_pairing_failed_tick)).ToTimeSpan() < PairingRetryBackoff;
-        }
-
         bool Adopt(bluetooth::Address *out_address, u32 *out_conn_id) {
             if (!events::TakeAdoptedConnection(out_address, out_conn_id)) {
                 return false;
@@ -1098,13 +1186,15 @@ namespace ams::ble {
             }
 
             std::shared_ptr<controller::BleHidController> ble_controller;
+            std::shared_ptr<controller::XboxOneBleController> xbox_controller;
             std::shared_ptr<controller::SwitchController> controller;
             if (g_controller_kind == ControllerKind_EightBitDo) {
                 log::Write("unsupported BLE controller type (8BitDo), skipping");
                 return false;
             } else {
-                auto c = std::make_shared<controller::XboxOneBleController>(address, conn_id, hid.service.id, hid.service.is_primary, hid.output_report.id);
+                auto c = std::make_shared<controller::XboxOneBleController>(address, conn_id, hid.service.id, hid.service.is_primary, hid.output_report.id, hid.has_output_report);
                 ble_controller = c;
+                xbox_controller = c;
                 controller = c;
             }
             {
@@ -1128,7 +1218,9 @@ namespace ams::ble {
                 slot->paired = paired;
                 slot->managed = managed;
                 slot->controller = ble_controller;
+                slot->xbox_controller = xbox_controller;
                 slot->switch_controller = controller;
+                slot->negotiated_max_interval = 0;
                 const s64 now_tick = os::GetSystemTick().GetInt64Value();
                 slot->present_tick = now_tick;
                 slot->last_input_tick = now_tick;
@@ -1136,20 +1228,9 @@ namespace ams::ble {
                 ScheduleNeutralReports(*slot);
             }
 
-            // Request stable BLE connection parameters (7.5-15ms interval, 4.0s supervision timeout)
-            // to prevent random 1-5 minute RF/supervision timeout drops, especially in Dock mode.
-            {
-                constexpr BtdrvBleConnectionParameter StableConnParams = {
-                    .min_conn_interval = 6,    // 7.5 ms
-                    .max_conn_interval = 12,   // 15.0 ms
-                    .min_ce_length     = 0,
-                    .max_ce_length     = 0,
-                    .slave_latency     = 4,
-                    .supervision_tout  = 400,  // 4.0 s (400 * 10 ms)
-                };
-                Result param_rc = btdrvSetBleConnectionParameter(address, &StableConnParams, false);
-                log::Write("btdrvSetBleConnectionParameter rc=0x%x", param_rc.GetValue());
-            }
+            // Request parameters that suit the whole set of connected pads, then keep them balanced when a
+            // controller is attached or removed (including the Classic 1708).
+            RebalanceConnectionParameters();
 
             // Watched as an established link from here on; the link's end is no longer the setup's
             events::AddLink(address, conn_id);
@@ -1159,7 +1240,7 @@ namespace ams::ble {
             events::SetCountManagedGattResults(false);
 
             controller::AttachVirtualController(controller);
-            g_pairing_failed_tick = 0;
+            ClearPairingFailures(&address);
             SaveRememberedDevice(address);
             if (g_controller_kind == ControllerKind_EightBitDo) {
                 SaveEightBitDoDevice(address);
@@ -1212,34 +1293,24 @@ namespace ams::ble {
             u16 reason;
             while (events::TakeLinkDown(&conn_id, &reason)) {
                 log::Write("controller disconnected conn_id=%u reason=0x%04x", conn_id, reason);
-                const bool paired = TeardownLink(conn_id, true);
+                static_cast<void>(TeardownLink(conn_id, true));
 
-                // A radio cycle is the one thing that lets a bonded pad pair again (skipped when the link ended
-                // because the console is going to sleep). An 8BitDo pad never bonds and needs none.
-                if (!paired) {
-                    continue;
-                }
+                // A single pad ending does not justify resetting the shared radio: that would drop the other
+                // working players. Only an explicit failed-pairing recovery may cycle it, with zero BLE links.
                 if (reason == 0xFE55) {
-                    // The Bluetooth stack already restarted on its own; pick up the new client_if instead of cycling again
-                    g_pairing_failed_tick = 0;
+                    // The stack already restarted; pick up its fresh client handles without another cycle.
+                    ClearPairingFailures();
                     g_extra_client_if = InvalidClientIf;
-                    g_cycle_pending = false;
                     if (u8 spare = events::GetSpareClientIf(); spare != InvalidClientIf) {
                         g_client_if = spare;
                         log::Write("stack restarted: switched to gatt client_if=%u", g_client_if);
                     }
-                    continue;
-                }
-                if (g_dropped_for_sleep) {
-                    log::Write("link was dropped for sleep, no radio cycle");
-                } else if (controller::GetControllerCount() > 0) {
-                    g_cycle_pending = true;
-                    log::Write("radio cycle put off: %u other controller(s) connected", static_cast<u32>(controller::GetControllerCount()));
-                } else {
-                    RecycleRadio();
                 }
             }
 
+            if (events::ConsumeControllerCountChanged()) {
+                RebalanceConnectionParameters();
+            }
             if (LinkCount() == 0) {
                 g_dropped_for_sleep = false;
             }
@@ -1282,15 +1353,20 @@ namespace ams::ble {
             events::SetInputSink(DeliverInputReport);
             LoadRememberedDevice();
             LoadEightBitDoDevices();
+            u32 pairing_window_generation = events::PairingWindowGeneration();
 
             for (;;) {
                 WaitForRadio();
                 ServiceLinks();
 
-                // Never start another BLE scan while a BLE controller is connected: scanning while an active
-                // BLE HID link is up crashes the Switch's Broadcom Bluetooth stack ~12 seconds later.
-                if (LinkCount() >= 1) {
-                    Idle(TimeSpan::FromMilliSeconds(500));
+                const u32 current_generation = events::PairingWindowGeneration();
+                if (current_generation != pairing_window_generation) {
+                    pairing_window_generation = current_generation;
+                    ClearPairingFailures();
+                    log::Write("BLE pairing window opened; ready to search (free slot=%s)", LinkCount() < MaxLinks ? "yes" : "no");
+                }
+
+                if (!RecoverRadioIfNeeded()) {
                     continue;
                 }
 
@@ -1302,12 +1378,20 @@ namespace ams::ble {
                 // Any gamepad in pairing mode while the Controllers screen is open; only remembered ones that are
                 // not connected yet, in short bursts, the rest of the time
                 const bool classic_busy = events::ClassicActivityWithin(ClassicActivityHoldOff);
-                const bool in_window = !classic_busy && events::IsPairingWindowOpen() && events::IsRadioEnabled() && !PairingBackoffActive();
-                const bool background = !classic_busy && !in_window && !PairingBackoffActive() && BackgroundScanWanted();
+                const bool in_window = !classic_busy && events::IsPairingWindowOpen() && events::IsRadioEnabled();
+                const bool background = !classic_busy && !in_window && BackgroundScanWanted();
                 if (!connected && (in_window || background)) {
                     bool eightbitdo = false;
-                    const bool only_remembered = !in_window && (LinkCount() > 0);
-                    Result rc = in_window ? Scan(&address, &eightbitdo, TimeSpan::FromSeconds(10)) : Scan(&address, &eightbitdo, BackgroundScanDuration, only_remembered);
+                    const bool only_remembered = false;
+                    // With another controller linked, scan in 2 s bursts and pause 2 s between them: the Broadcom
+                    // stack tolerates that, unlike a long scan alongside an active BLE HID link.
+                    const TimeSpan scan_duration = in_window
+                        ? ((LinkCount() > 0) ? TimeSpan::FromSeconds(2) : TimeSpan::FromSeconds(10))
+                        : BackgroundScanDuration;
+                    Result rc = Scan(&address, &eightbitdo, scan_duration, only_remembered);
+                    if (svc::ResultTimedOut::Includes(rc) && in_window && (LinkCount() > 0) && events::IsPairingWindowOpen()) {
+                        events::Pump(TimeSpan::FromSeconds(2));
+                    }
                     if (Adopt(&address, &conn_id)) {
                         connected = true;
                     } else if (R_SUCCEEDED(rc)) {
@@ -1324,7 +1408,8 @@ namespace ams::ble {
                 }
 
                 if (!connected) {
-                    Idle(in_window ? TimeSpan::FromMilliSeconds(300) : (!background ? TimeSpan::FromSeconds(1) : (LinkCount() > 0 ? BackgroundScanPauseLinked : BackgroundScanPause)));
+                    Idle(in_window ? ((LinkCount() > 0) ? TimeSpan::FromSeconds(2) : TimeSpan::FromMilliSeconds(300))
+                                   : (!background ? TimeSpan::FromSeconds(1) : BackgroundScanPause));
                     continue;
                 }
 
@@ -1336,6 +1421,7 @@ namespace ams::ble {
                 // A link that drops as soon as it comes up (0x3e) leaves nothing to tell the pad by; just try again
                 if (events::IsDisconnected()) {
                     log::Write("link lost during discovery reason=0x%04x", events::GetDisconnectReason());
+                    NotePairingFailure(address);
                     Disconnect();
                     Idle(TimeSpan::FromSeconds(1));
                     continue;
@@ -1349,15 +1435,6 @@ namespace ams::ble {
                 // that needs encryption; see whether it serves its HID service without, before pairing at all
                 bool paired = false;
                 if (g_controller_kind != ControllerKind_EightBitDo) {
-                    if (g_cycle_pending) {
-                        g_cycle_pending = false;
-                        log::Write("radio cycle deferred from the last link, doing it before pairing");
-                        HoldEightBitDo();
-                        Disconnect();
-                        RecycleRadio();
-                        Idle(TimeSpan::FromSeconds(3));
-                        continue;
-                    }
                     // The stack runs one LE pairing at a time, and an 8BitDo pad starts one it never finishes: with
                     // an 8BitDo pad connected every Xbox bond was refused within 0.7 s (cancelling the 8BitDo bond
                     // changed nothing), and a refused bond leaves the stack refusing the next ones until it is
@@ -1366,23 +1443,24 @@ namespace ams::ble {
                     bluetooth::Address eightbitdo_addresses[MaxLinks];
                     u32 eightbitdo_conn_ids[MaxLinks];
                     if (GetEightBitDoLinks(eightbitdo_addresses, eightbitdo_conn_ids) > 0) {
-                        log::Write("8BitDo pad connected: restarting the stack so the Xbox pad can pair first");
+                        log::Write("8BitDo pad connected: deferring Xbox pairing until the stack can be recovered");
                         HoldEightBitDo();
                         Disconnect();
-                        RecycleRadio();
+                        g_radio_recovery.Request();
                         Idle(TimeSpan::FromSeconds(3));
                         continue;
                     }
 
                     const bool bonded = Pair(address);
                     if (!bonded) {
-                        g_pairing_failed_tick = os::GetSystemTick().GetInt64Value();
-                        log::Write("backing off for %lds before trying to pair again", PairingRetryBackoff.GetSeconds());
+                        NotePairingFailure(address);
+                        g_radio_recovery.Request();
+                        log::Write("pairing failed, backing off for %ldms before trying this pad again", PairingRetryBackoffMs);
+                        if (events::IsRadioEnabled()) {
+                            static_cast<void>(btdrvCancelBond(address));
+                        }
                         Disconnect();
-                        // A cycle clears the backoff: the next attempt is against a fresh stack. A connection asked for
-                        // within a couple of seconds of the cycle fails to be established (0x3e), so let it settle.
-                        RecycleRadio();
-                        Idle(TimeSpan::FromSeconds(3));
+                        Idle(TimeSpan::FromSeconds(1));
                         continue;
                     }
                     paired = true;
@@ -1428,6 +1506,11 @@ namespace ams::ble {
                     if ((g_controller_kind == ControllerKind_EightBitDo) && !managed) {
                         g_eightbitdo_managed = true;
                         log::Write("8BitDo pad goes back to the managed data path");
+                    }
+                    NotePairingFailure(address);
+                    g_radio_recovery.Request();
+                    if (events::IsRadioEnabled()) {
+                        static_cast<void>(btdrvCancelBond(address));
                     }
                     Disconnect();
                     Idle(TimeSpan::FromSeconds(1));

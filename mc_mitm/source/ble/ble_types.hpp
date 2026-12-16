@@ -20,6 +20,9 @@
 
 namespace ams::ble {
 
+    constexpr size_t MaxBleControllers = 4;
+    constexpr u32 InvalidSlot          = 0xFFFFFFFF;
+
     constexpr u32 InvalidConnId   = 0xFFFFFFFF;
     constexpr u8  InvalidClientIf = 0xFF;
 
@@ -27,7 +30,8 @@ namespace ams::ble {
     constexpr u8 BleConnectionStatus_Connected    = 0;
     constexpr u8 BleConnectionStatus_Disconnected = 2;
     constexpr u8 BleScanStatus_NewDevice          = 2;
-    constexpr u8 GattNotifyType_Notification      = 4;
+    constexpr u8 GattNotifyType_WriteCharacteristic = BtdrvGattOperationType_CharacteristicWrite;
+    constexpr u8 GattNotifyType_Notification        = BtdrvGattOperationType_Notification;
 
     /* Bluetooth SIG assigned numbers for HID over GATT (HOGP) */
     constexpr u16 GattServiceHid           = 0x1812;

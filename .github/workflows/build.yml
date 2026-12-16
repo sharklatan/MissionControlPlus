@@ -1,0 +1,35 @@
+name: Build (multi-controller BLE)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+    steps:
+      - name: Checkout with submodules
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Ensure zip is available
+        run: |
+          if ! command -v zip >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y zip
+          fi
+
+      - name: Build release package
+        run: make dist
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ruby-ble-multi-${{ github.run_number }}
+          path: dist/*.zip
+          if-no-files-found: error

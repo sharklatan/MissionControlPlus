@@ -17,6 +17,7 @@
 #include <stratosphere.hpp>
 #include <algorithm>
 #include "../utils.hpp"
+#include "../ble/ble_events.hpp"
 #include "../btm_mitm/btm_device_condition.hpp"
 
 namespace ams::controller {
@@ -339,17 +340,23 @@ namespace ams::controller {
             // Try to disconnect the controller
             btdrvCloseHidConnection(controller->Address());
         }
+
+        ble::events::NotifyControllerCountChanged();
     }
 
     void RemoveHandler(bluetooth::Address address) {
-        std::scoped_lock lk(g_controller_lock);
-
-        for (auto it = g_controllers.begin(); it < g_controllers.end(); ++it) {
-            if (utils::BluetoothAddressCompare((*it)->Address(), address)) {
-                g_controllers.erase(it);
-                return;
+        bool removed = false;
+        {
+            std::scoped_lock lk(g_controller_lock);
+            for (auto it = g_controllers.begin(); it < g_controllers.end(); ++it) {
+                if (utils::BluetoothAddressCompare((*it)->Address(), address)) {
+                    g_controllers.erase(it);
+                    removed = true;
+                    break;
+                }
             }
         }
+        if (removed) ble::events::NotifyControllerCountChanged();
     }
 
     std::shared_ptr<SwitchController> LocateHandler(bluetooth::Address address) {
@@ -376,6 +383,7 @@ namespace ams::controller {
 
         // Let hid know there is a new device to pick up
         mitm::btm::condition::Signal();
+        ble::events::NotifyControllerCountChanged();
     }
 
     void ReattachVirtualController(std::shared_ptr<SwitchController> controller) {
@@ -386,6 +394,7 @@ namespace ams::controller {
         }
 
         mitm::btm::condition::Signal();
+        ble::events::NotifyControllerCountChanged();
     }
 
     void DetachVirtualController(bluetooth::Address address) {
@@ -407,20 +416,23 @@ namespace ams::controller {
     // Drops the handlers of controllers connected through the stack (not the virtual Bluetooth LE ones), whose
     // connections are gone once the stack has been restarted
     size_t RemovePhysicalHandlers() {
-        std::scoped_lock lk(g_controller_lock);
-
-        size_t removed = 0;
-        for (auto it = g_controllers.begin(); it < g_controllers.end();) {
-            const bool is_virtual = std::any_of(g_virtual_devices.begin(), g_virtual_devices.end(), [&](const bluetooth::Address &address) {
-                return utils::BluetoothAddressCompare(address, (*it)->Address());
-            });
-            if (is_virtual) {
-                ++it;
-            } else {
-                it = g_controllers.erase(it);
-                ++removed;
+        size_t removed;
+        {
+            std::scoped_lock lk(g_controller_lock);
+            removed = 0;
+            for (auto it = g_controllers.begin(); it < g_controllers.end();) {
+                const bool is_virtual = std::any_of(g_virtual_devices.begin(), g_virtual_devices.end(), [&](const bluetooth::Address &address) {
+                    return utils::BluetoothAddressCompare(address, (*it)->Address());
+                });
+                if (is_virtual) {
+                    ++it;
+                } else {
+                    it = g_controllers.erase(it);
+                    ++removed;
+                }
             }
         }
+        if (removed) ble::events::NotifyControllerCountChanged();
         return removed;
     }
 

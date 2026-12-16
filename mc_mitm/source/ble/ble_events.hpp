@@ -15,6 +15,7 @@
  */
 #pragma once
 #include "ble_types.hpp"
+#include <atomic>
 
 namespace ams::ble::events {
 
@@ -36,6 +37,7 @@ namespace ams::ble::events {
     void SetRegistering(bool registering);
     void SetScanning(bool scanning);
     void ExpectFilterEvent();
+    void CancelExpectedFilterEvent();
 
     void SetTarget(const bluetooth::Address *address);
     bool GetTarget(bluetooth::Address *out);
@@ -83,6 +85,12 @@ namespace ams::ble::events {
     // btm runs classic inquiry while the Controllers screen is open; that is the window for pairing new pads
     void SetInquiryActive(bool active);
     bool IsPairingWindowOpen();
+    u32 PairingWindowGeneration();
+
+    // Set by controller_management whenever the total number of controllers changes, so the BLE host can
+    // rebalance connection intervals when a Classic controller (or another BLE pad) comes or goes.
+    void NotifyControllerCountChanged();
+    bool ConsumeControllerCountChanged();
 
     // Classic Bluetooth activity: btm stopping its inquiry (it found a controller and is about to connect to
     // it), and connection or pairing events for classic devices. A BLE scan running at the same time as a
@@ -106,6 +114,10 @@ namespace ams::ble::events {
     // Last GATT client btm registered, usable as ours since btm never connects with it on a retail console
     u8 GetSpareClientIf();
     void ClearSpareClientIf();
+    // All GATT clients registered by btm since the last stack restart; each BLE link gets its own client_if.
+    size_t GetAvailableClientIfCount();
+    u8 GetClientIfForSlot(u32 slot);
+    u32 GetClientRegistrationGeneration();
 
     // Force-mark an established link as down (e.g. GATT write failure, stack restart, or self-healing scan)
     void MarkLinkDown(u32 conn_id, u16 reason);
@@ -130,19 +142,31 @@ namespace ams::ble::events {
 
     template<typename F>
     bool WaitFor(bluetooth::BleEventType want, TimeSpan timeout, EventRecord *out, F pred) {
-        static EventRecord s_record;
+        EventRecord record;
 
         const auto deadline = os::GetSystemTick().ToTimeSpan() + timeout;
         for (;;) {
-            while (Pop(&s_record)) {
-                Log(s_record);
+            while (Pop(&record)) {
+                Log(record);
                 if (auto sink = GetSink(); sink) {
-                    sink(s_record);
+                    sink(record);
                 }
 
-                if (((want == InvalidType) || (s_record.type == want)) && pred(s_record)) {
+                if (((want == InvalidType) || (record.type == want)) && pred(record)) {
                     if (out) {
-                        *out = s_record;
+                        *out = record;
+                    }
+                    return true;
+                }
+                if (os::GetSystemTick().ToTimeSpan() >= deadline) return false;
+            }
+
+            // State-only predicates (disconnect, radio off, count changed) can become true without an event.
+            if (want == InvalidType) {
+                EventRecord wake_probe = { InvalidType, false, {} };
+                if (pred(wake_probe)) {
+                    if (out) {
+                        *out = wake_probe;
                     }
                     return true;
                 }

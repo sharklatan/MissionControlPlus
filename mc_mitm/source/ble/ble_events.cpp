@@ -42,7 +42,12 @@ namespace ams::ble::events {
         constinit bool g_registering = false;
         constinit bool g_scanning = false;
         constinit u32 g_expected_filter_events = 0;
+        constexpr size_t MaxClientIfs = 4;
+        constinit u8 g_available_client_ifs[MaxClientIfs] = { InvalidClientIf, InvalidClientIf, InvalidClientIf, InvalidClientIf };
+        constinit size_t g_client_if_count = 0;
+        constinit u32 g_client_registration_generation = 0;
         constinit u8 g_spare_client_if = InvalidClientIf;
+        std::atomic<bool> g_controller_count_changed{false};
 
         constinit bool g_have_target = false;
         constinit bluetooth::Address g_target = {};
@@ -101,6 +106,7 @@ namespace ams::ble::events {
         constinit bool g_radio_cycled = false;
 
         constinit s64 g_inquiry_started_tick = 0;
+        constinit u32 g_pairing_window_generation = 0;
         constinit s64 g_classic_activity_tick = 0;
         constinit bool g_bond_complete = false;
 
@@ -130,6 +136,44 @@ namespace ams::ble::events {
             }
         }
 
+        void ResetClientIfsLocked() {
+            g_client_if_count = 0;
+            g_spare_client_if = InvalidClientIf;
+            for (size_t i = 0; i < MaxClientIfs; ++i) {
+                g_available_client_ifs[i] = InvalidClientIf;
+            }
+        }
+
+        void TrackClientRegistrationLocked(u8 client_if, bool success) {
+            if (success) {
+                ++g_client_registration_generation;
+                g_spare_client_if = client_if;
+                for (size_t i = 0; i < g_client_if_count; ++i) {
+                    if (g_available_client_ifs[i] == client_if) return;
+                }
+                if (g_client_if_count < MaxClientIfs) {
+                    g_available_client_ifs[g_client_if_count++] = client_if;
+                }
+            } else if (client_if == InvalidClientIf) {
+                // Stack-wide registration failure/restart discards every handle
+                ++g_client_registration_generation;
+                ResetClientIfsLocked();
+            } else {
+                for (size_t i = 0; i < g_client_if_count; ++i) {
+                    if (g_available_client_ifs[i] == client_if) {
+                        for (size_t j = i; j + 1 < g_client_if_count; ++j) {
+                            g_available_client_ifs[j] = g_available_client_ifs[j + 1];
+                        }
+                        g_available_client_ifs[--g_client_if_count] = InvalidClientIf;
+                        if (g_spare_client_if == client_if) {
+                            g_spare_client_if = g_client_if_count > 0 ? g_available_client_ifs[g_client_if_count - 1] : InvalidClientIf;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
         bool IsConnectionFamily(bluetooth::BleEventType type) {
             switch (type) {
                 case BtdrvBleEventType_ClientConnection:
@@ -150,6 +194,8 @@ namespace ams::ble::events {
     bool OnBleEvent(bluetooth::BleEventType type, const bluetooth::BleEventInfo *info) {
         if (type == BtdrvBleEventType_ClientNotify) {
             auto &notify = info->client_notify;
+            // Rumble write completions are asynchronous and must never perturb the GATT setup waits.
+            const bool rumble_write = (notify.op_type == GattNotifyType_WriteCharacteristic) && IsUuid16(notify.char_uuid, GattCharReport);
             InputSink sink;
             bool count_results;
             bool setup_link, established;
@@ -161,12 +207,12 @@ namespace ams::ble::events {
                 established = IsLinkConnIdLocked(notify.conn_id);
             }
             if (setup_link || established) {
-                if (sink && (notify.op_type == GattNotifyType_Notification) && IsUuid16(notify.char_uuid, GattCharReport)) {
+                if (!rumble_write && sink && (notify.op_type == GattNotifyType_Notification) && IsUuid16(notify.char_uuid, GattCharReport)) {
                     sink(notify.conn_id, notify.data, std::min<size_t>(notify.size, sizeof(notify.data)));
                     return true;
                 }
                 // Only the link being set up waits on results; an established pad's rumble writes must not count
-                if (setup_link && count_results && (notify.op_type != GattNotifyType_Notification)) {
+                if (setup_link && count_results && !rumble_write && (notify.op_type != GattNotifyType_Notification)) {
                     NoteGattResult(notify.result);
                 }
             }
@@ -188,8 +234,11 @@ namespace ams::ble::events {
                 case BtdrvBleEventType_ClientRegistration:
                 case BtdrvBleEventType_ServerRegistration:
                     ours = g_registering;
-                    if (!ours && (type == BtdrvBleEventType_ClientRegistration) && (info->client_registration.result == 0) && (info->client_registration.status == 1)) {
-                        g_spare_client_if = info->client_registration.client_if;
+                    if ((type == BtdrvBleEventType_ClientRegistration) &&
+                        ((info->client_registration.result == 0) && (info->client_registration.status == 1))) {
+                        // btm's clients are registered while we own BLE too; track all of them so separate
+                        // client_ifs can be handed to separate links.
+                        TrackClientRegistrationLocked(info->client_registration.client_if, true);
                     }
                     break;
                 case BtdrvBleEventType_ScanResult:
@@ -214,6 +263,18 @@ namespace ams::ble::events {
             if (g_have_target && AddressEqual(connection.address, g_target) && !connected) {
                 g_disconnected = true;
                 g_disconnect_reason = connection.reason;
+            }
+
+            if (!connected && (connection.result == 55)) {
+                // Stack-wide teardown: every link is gone, not just the setup target.
+                for (auto &link : g_links) {
+                    if (link.used && !link.down) {
+                        link.down = true;
+                        link.reason = 0xFE55;
+                    }
+                }
+                ++g_client_registration_generation;
+                ResetClientIfsLocked();
             }
 
             if (!connected) {
@@ -248,6 +309,22 @@ namespace ams::ble::events {
     }
 
     bool OnCoreEvent(u32 type, const bluetooth::EventInfo *info) {
+        {
+            std::scoped_lock lk(g_lock);
+            if ((type == BtdrvEventType_BluetoothCrash) && g_owns_ble) {
+                // Handles from the old stack are gone; wait for fresh registrations before connecting again.
+                ++g_client_registration_generation;
+                ResetClientIfsLocked();
+                g_have_target = false;
+                g_conn_id = InvalidConnId;
+                g_disconnected = false;
+                g_bond_complete = false;
+                g_have_attempted = false;
+                g_adopted = false;
+                g_expected_filter_events = 0;
+            }
+        }
+
         bool have_target;
         bluetooth::Address target;
         bluetooth::Address claimed[MaxClaimed];
@@ -360,6 +437,11 @@ namespace ams::ble::events {
     void ExpectFilterEvent() {
         std::scoped_lock lk(g_lock);
         ++g_expected_filter_events;
+    }
+
+    void CancelExpectedFilterEvent() {
+        std::scoped_lock lk(g_lock);
+        if (g_expected_filter_events) --g_expected_filter_events;
     }
 
     void SetTarget(const bluetooth::Address *address) {
@@ -570,7 +652,9 @@ namespace ams::ble::events {
 
     void SetInquiryActive(bool active) {
         std::scoped_lock lk(g_lock);
+        if (active && (g_inquiry_started_tick == 0)) ++g_pairing_window_generation;
         g_inquiry_started_tick = active ? os::GetSystemTick().GetInt64Value() : 0;
+        if (!active) g_ring_event.Signal();
     }
 
     // Open for as long as btm is searching for a controller, which is what the Controllers screen has it do:
@@ -578,6 +662,20 @@ namespace ams::ble::events {
     bool IsPairingWindowOpen() {
         std::scoped_lock lk(g_lock);
         return g_inquiry_started_tick != 0;
+    }
+
+    u32 PairingWindowGeneration() {
+        std::scoped_lock lk(g_lock);
+        return g_pairing_window_generation;
+    }
+
+    void NotifyControllerCountChanged() {
+        g_controller_count_changed.store(true, std::memory_order_release);
+        g_ring_event.Signal();
+    }
+
+    bool ConsumeControllerCountChanged() {
+        return g_controller_count_changed.exchange(false, std::memory_order_acq_rel);
     }
 
     void NoteClassicActivity() {
@@ -649,7 +747,23 @@ namespace ams::ble::events {
 
     void ClearSpareClientIf() {
         std::scoped_lock lk(g_lock);
-        g_spare_client_if = InvalidClientIf;
+        ResetClientIfsLocked();
+    }
+
+    size_t GetAvailableClientIfCount() {
+        std::scoped_lock lk(g_lock);
+        return g_client_if_count;
+    }
+
+    u8 GetClientIfForSlot(u32 slot) {
+        std::scoped_lock lk(g_lock);
+        if (slot < g_client_if_count) return g_available_client_ifs[slot];
+        return g_client_if_count > 0 ? g_available_client_ifs[0] : g_spare_client_if;
+    }
+
+    u32 GetClientRegistrationGeneration() {
+        std::scoped_lock lk(g_lock);
+        return g_client_registration_generation;
     }
 
     u32 TakeRingDropped() {
