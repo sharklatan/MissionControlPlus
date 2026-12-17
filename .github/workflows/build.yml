@@ -1,5 +1,8 @@
 name: Build (multi-controller BLE)
 
+permissions:
+  contents: write
+
 on:
   push:
   pull_request:
@@ -46,3 +49,14 @@ jobs:
           name: Ruby-ble-multi-${{ github.run_number }}
           path: dist/*.zip
           if-no-files-found: error
+
+      - name: Publish prerelease
+        if: github.event_name != "pull_request" && github.ref == "refs/heads/ble-multi"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ble-multi-build-${{ github.run_number }}
+          name: Ruby multi-controller BLE build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          make_latest: false
+          files: dist/*.zip
