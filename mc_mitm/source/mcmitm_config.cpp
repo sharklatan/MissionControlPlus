@@ -45,7 +45,8 @@ namespace ams::mitm {
                 .enable = true,
                 .log = true,
                 .radio_cycle = true,
-                .auto_connect = true
+                .auto_connect = true,
+                .max_ble_links = 3
             }
         };
 
@@ -132,6 +133,8 @@ namespace ams::mitm {
                     ParseBoolean(value, &config->ble.radio_cycle);
                 } else if (strcasecmp(name, "auto_connect") == 0) {
                     ParseBoolean(value, &config->ble.auto_connect);
+                } else if (strcasecmp(name, "max_ble_links") == 0) {
+                    ParseInt(value, &config->ble.max_ble_links, 2, 3);
                 }
             } else {
                 return 0;
