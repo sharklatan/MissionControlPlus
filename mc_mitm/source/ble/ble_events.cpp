@@ -71,7 +71,7 @@ namespace ams::ble::events {
             bool down;
             u16 reason;
         };
-        constexpr size_t MaxLinks = 4;
+        constexpr size_t MaxLinks = 2;
         constinit LinkState g_links[MaxLinks] = {};
 
         bool IsLinkConnIdLocked(u32 conn_id) {

@@ -20,7 +20,7 @@
 
 namespace ams::ble {
 
-    constexpr size_t MaxBleControllers = 4;
+    constexpr size_t MaxBleControllers = 2;
     constexpr u32 InvalidSlot          = 0xFFFFFFFF;
 
     constexpr u32 InvalidConnId   = 0xFFFFFFFF;

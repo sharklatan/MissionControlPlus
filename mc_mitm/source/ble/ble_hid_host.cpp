@@ -259,10 +259,13 @@ namespace ams::ble {
             }
         }
 
-        // Choose BLE parameters from BLE GATT links only. Classic controllers and Joy-Con
-        // do not consume BLE links and must not change this policy.
-        u16 GetTargetMaxConnectionInterval(size_t active_ble_links) {
-            return active_ble_links >= 3 ? 12 : 6;
+        // Requests connection parameters appropriate to the number of active pads. One pad keeps Ruby's proven
+        // stable interval; more pads share the radio at a 15 ms harmonic (25 ms for crowded mixed setups).
+        u16 GetTargetMaxConnectionInterval(size_t active_count) {
+            const size_t total_controllers = std::max({static_cast<size_t>(1), active_count, controller::GetControllerCount()});
+            if ((total_controllers >= 4) && (total_controllers > active_count)) return 20;
+            if (total_controllers >= 2) return 12;
+            return 0;
         }
 
         u16 RequestConnectionParameters(const bluetooth::Address &address, size_t active_count) {
@@ -275,8 +278,8 @@ namespace ams::ble {
                 .slave_latency     = 4,
                 .supervision_tout  = 400,
             };
-            if (max_interval >= 12) {
-                param.min_conn_interval = max_interval;
+            if (max_interval != 0) {
+                param.min_conn_interval = (max_interval == 20) ? 16 : max_interval;
                 param.max_conn_interval = max_interval;
                 param.slave_latency = 0;
                 param.supervision_tout = 300;
@@ -286,8 +289,8 @@ namespace ams::ble {
             log::Write("btdrvSetBleConnectionParameter [%02x:%02x:%02x:%02x:%02x:%02x] min=%u max=%u latency=%u timeout=%u pads=%zu rc=0x%x",
                 address.address[0], address.address[1], address.address[2], address.address[3], address.address[4], address.address[5],
                 param.min_conn_interval, param.max_conn_interval, param.slave_latency, param.supervision_tout,
-                LinkCount(), rc.GetValue());
-            return R_SUCCEEDED(rc) ? max_interval : 0;
+                controller::GetControllerCount(), rc.GetValue());
+            return R_SUCCEEDED(rc) ? (max_interval ? max_interval : 12) : 0;
         }
 
         void RebalanceConnectionParameters() {
@@ -295,8 +298,6 @@ namespace ams::ble {
             if (!events::IsRadioEnabled()) return;
             const size_t active_count = LinkCount();
             if (active_count == 0) return;
-            log::Write("BLE connection policy: %zu active BLE link(s), configured maximum=%d",
-                active_count, mitm::GetGlobalConfig()->ble.max_ble_links);
             const u16 target_max = GetTargetMaxConnectionInterval(active_count);
             std::scoped_lock lk(g_controller_lock);
             for (auto &link : g_links) {
@@ -750,14 +751,9 @@ namespace ams::ble {
             if (!AutoConnectEnabled() || !events::IsRadioEnabled() || events::IsPairingWindowOpen()) {
                 return false;
             }
-            // Scanning while active BLE HID links are up risks the Broadcom stack crash seen on this console.
-            // Keep the two-link safe mode: background discovery is allowed only until the first BLE pad.
+            // Scanning while an active BLE HID link is up risks the Broadcom stack crash seen on this console.
+            // Pair additional pads only from Change Grip/Order; background scans stay limited to zero links.
             return (LinkCount() == 0);
-        }
-
-        bool PairingScanWanted(size_t active_links) {
-            // Only BLE GATT links count. A limit of 2 leaves room for a classic 1708 and Joy-Con.
-            return active_links < static_cast<size_t>(mitm::GetGlobalConfig()->ble.max_ble_links);
         }
 
         // Set when PrepareForSleep dropped the link: that end of link is no reason to cycle the radio on wake
@@ -840,10 +836,6 @@ namespace ams::ble {
         bool RecoverRadioIfNeeded() {
             static size_t reported_active_links = 0;
             const size_t active_links = LinkCount();
-            if (active_links >= static_cast<size_t>(mitm::GetGlobalConfig()->ble.max_ble_links)) {
-                // Do not cycle a stack while the configured number of BLE links is already working.
-                return true;
-            }
             const bool deferred = g_radio_recovery.Pending() && mitm::GetGlobalConfig()->ble.radio_cycle &&
                 events::IsPairingWindowOpen() && events::IsRadioEnabled() && (active_links != 0);
             if (deferred && (active_links != reported_active_links)) {
@@ -1368,9 +1360,7 @@ namespace ams::ble {
                 // Any gamepad in pairing mode while the Controllers screen is open; only remembered ones that are
                 // not connected yet, in short bursts, the rest of the time
                 const bool classic_busy = events::ClassicActivityWithin(ClassicActivityHoldOff);
-                // Classic pairing and active BLE links share the Broadcom radio. Do not start BLE discovery in that window.
-                const bool in_window = !classic_busy && events::IsPairingWindowOpen() && events::IsRadioEnabled()
-                    && PairingScanWanted(LinkCount());
+                const bool in_window = !classic_busy && events::IsPairingWindowOpen() && events::IsRadioEnabled();
                 const bool background = !classic_busy && !in_window && BackgroundScanWanted();
                 if (!connected && (in_window || background)) {
                     bool eightbitdo = false;
